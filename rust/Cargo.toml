@@ -51,16 +51,16 @@ zeroize = "1"
 yrs = { version = "=0.26.0", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"], optional = true }
 # berlinmesh/reticulum, for the native mesh transport.
-reticulum-announce = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "6669dc5d220e647510701599ed0292d4abd38715", features = ["rustcrypto"], optional = true }
-reticulum-channel = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "6669dc5d220e647510701599ed0292d4abd38715", optional = true }
-reticulum-client = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "6669dc5d220e647510701599ed0292d4abd38715", optional = true }
-reticulum-id = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "6669dc5d220e647510701599ed0292d4abd38715", features = ["rustcrypto"], optional = true }
-reticulum-iface = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "6669dc5d220e647510701599ed0292d4abd38715", optional = true }
-reticulum-ip-iface = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "6669dc5d220e647510701599ed0292d4abd38715", optional = true }
-reticulum-link = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "6669dc5d220e647510701599ed0292d4abd38715", features = ["rustcrypto"], optional = true }
-reticulum-msgpack = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "6669dc5d220e647510701599ed0292d4abd38715", optional = true }
-reticulum-packet = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "6669dc5d220e647510701599ed0292d4abd38715", optional = true }
-reticulum-router = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "6669dc5d220e647510701599ed0292d4abd38715", optional = true }
+reticulum-announce = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "40cf0fec806b9bb6e9db8b5e5df9bb4b6cb43624", features = ["rustcrypto"], optional = true }
+reticulum-channel = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "40cf0fec806b9bb6e9db8b5e5df9bb4b6cb43624", optional = true }
+reticulum-client = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "40cf0fec806b9bb6e9db8b5e5df9bb4b6cb43624", optional = true }
+reticulum-id = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "40cf0fec806b9bb6e9db8b5e5df9bb4b6cb43624", features = ["rustcrypto"], optional = true }
+reticulum-iface = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "40cf0fec806b9bb6e9db8b5e5df9bb4b6cb43624", optional = true }
+reticulum-ip-iface = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "40cf0fec806b9bb6e9db8b5e5df9bb4b6cb43624", optional = true }
+reticulum-link = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "40cf0fec806b9bb6e9db8b5e5df9bb4b6cb43624", features = ["rustcrypto"], optional = true }
+reticulum-msgpack = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "40cf0fec806b9bb6e9db8b5e5df9bb4b6cb43624", optional = true }
+reticulum-packet = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "40cf0fec806b9bb6e9db8b5e5df9bb4b6cb43624", optional = true }
+reticulum-router = { git = "https://git.emcomm.cc/berlinmesh/reticulum", rev = "40cf0fec806b9bb6e9db8b5e5df9bb4b6cb43624", optional = true }
 # BACAP in Rust, CTIDH via highctidh-rs; pinned to unmerged hpqc#159 (no_std), which pins highctidh-rs feae6de.
 hpqc = { git = "https://github.com/katzenpost/hpqc", rev = "78696ceb9c7ebdb2b431b9c9a282c0db312518f2", optional = true }
 getrandom = { version = "0.4", features = ["sys_rng"], optional = true }
