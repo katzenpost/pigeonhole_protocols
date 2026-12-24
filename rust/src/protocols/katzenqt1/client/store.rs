@@ -8,8 +8,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::protocols::katzenqt1::engine::*;
@@ -21,8 +20,9 @@ use serde_json::{Value, json};
 
 use crate::protocols::katzenqt1::client::exec::Files;
 use crate::protocols::katzenqt1::client::sealed_file::{
-    Backend, SealedFile, Unopened, is_sealed, open_file, seal_file, write_in_place,
+    Backend, SealedFile, Unopened, is_sealed, open_file, seal_file, write_in_place_at,
 };
+use crate::protocols::katzenqt1::client::state_dir::StateDir;
 
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const RECORDS: TableDefinition<&str, &[u8]> = TableDefinition::new("records");
@@ -70,8 +70,10 @@ pub struct Options {
     pub key: Option<Secret>,
 }
 
+/// The state, kept in a directory held open: once it is opened, every file of the state is
+/// reached through the directory's descriptor, not by a path.
 pub struct Store {
-    dir: PathBuf,
+    dir: StateDir,
     db: Database,
     opts: Options,
     /// Each conversation's record as last saved, so that one unchanged is not written.
@@ -342,14 +344,20 @@ impl redb::StorageBackend for NoSync {
     }
 }
 
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
+/// The unsealed database under `dir`, made if it is not there; synced unless `no_sync`.
+fn plain_db(dir: &StateDir, no_sync: bool) -> Result<Database> {
+    let backend = redb::backends::FileBackend::new(dir.read_write(PLAIN).map_err(e)?).map_err(e)?;
+    if no_sync {
+        Database::builder().create_with_backend(NoSync(backend)).map_err(e)
+    } else {
+        Database::builder().create_with_backend(backend).map_err(e)
+    }
 }
 
 /// Write over a file and remove it. Flash storage may keep its old blocks anyway.
-fn wipe(p: &Path) -> std::io::Result<()> {
-    let len = std::fs::metadata(p)?.len();
-    let mut f = std::fs::OpenOptions::new().write(true).open(p)?;
+fn wipe(dir: &StateDir, name: &str) -> std::io::Result<()> {
+    let len = dir.len(name)?;
+    let mut f = dir.write_over(name)?;
     let zeros = vec![0u8; 64 * 1024];
     let mut left = len;
     while left > 0 {
@@ -358,52 +366,32 @@ fn wipe(p: &Path) -> std::io::Result<()> {
         left -= n as u64;
     }
     f.sync_all()?;
-    std::fs::remove_file(p)
-}
-
-/// The files under `dir`, by their names relative to it.
-fn tree(dir: &Path, rel: &str, out: &mut Vec<String>) -> std::io::Result<()> {
-    for x in std::fs::read_dir(dir)? {
-        let x = x?;
-        let name = x.file_name().to_string_lossy().into_owned();
-        let name = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-        if x.file_type()?.is_dir() {
-            tree(&x.path(), &name, out)?;
-        } else {
-            out.push(name);
-        }
-    }
-    Ok(())
+    dir.remove(name)
 }
 
 impl Store {
-    /// Open the state in `dir`, making it if need be.
+    /// Open the state in the directory at `dir`, making it if need be: [`Store::open_dir`] on the
+    /// directory, opened.
     pub fn open(dir: impl AsRef<Path>, opts: Options) -> Result<Store> {
-        let dir = dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&dir).map_err(e)?;
+        Store::open_dir(StateDir::create(dir).map_err(e)?, opts)
+    }
+
+    /// Open the state in `dir`, a directory already open. Nothing after names a path: every file
+    /// of the state is reached through `dir`, so a caller may open it and then give up its other
+    /// access to the file system.
+    pub fn open_dir(dir: StateDir, opts: Options) -> Result<Store> {
+        let has = |name| dir.exists(name).map_err(e);
         let (db, sealed) = match &opts.key {
-            None if dir.join(SEALED).exists() || dir.join(SEALING).exists() => {
+            None if has(SEALED)? || has(SEALING)? => {
                 return Err(StoreError::Locked);
             }
-            None if opts.no_sync => {
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(dir.join(PLAIN))
-                    .map_err(e)?;
-                let backend = NoSync(redb::backends::FileBackend::new(file).map_err(e)?);
-                (Database::builder().create_with_backend(backend).map_err(e)?, None)
-            }
-            None => (Database::create(dir.join(PLAIN)).map_err(e)?, None),
-            Some(_) if dir.join(PLAIN).exists() || dir.join(SEALING).exists() => {
+            None => (plain_db(&dir, opts.no_sync)?, None),
+            Some(_) if has(PLAIN)? || has(SEALING)? => {
                 return Err(StoreError::Unsealed);
             }
             Some(k) => {
-                let lock = std::fs::File::open(&dir).map_err(e)?;
-                lock.try_lock().map_err(|_| e("the state is open elsewhere"))?;
-                let f = SealedFile::open(dir.join(SEALED), k.clone(), opts.no_sync).map_err(|x| match x {
+                let lock = dir.lock().map_err(|_| e("the state is open elsewhere"))?;
+                let f = SealedFile::open(dir.clone(), SEALED, k.clone(), opts.no_sync).map_err(|x| match x {
                     Unopened::Locked => StoreError::Locked,
                     Unopened::Io(x) => e(x),
                 })?;
@@ -489,23 +477,17 @@ impl Store {
         }
     }
 
-    /// Where a file under the state directory is, refusing names that leave it.
-    pub fn path(&self, name: &str) -> Result<PathBuf> {
-        within(&self.dir, name).map_err(|_| e(format!("{name:?} is outside the state directory")))
-    }
-
     /// Write a file and sync it and its directory, so that it is on disk before any state that
     /// names it.
     fn keep(&self, f: &FileWrite) -> Result<()> {
-        let p = self.path(&f.file)?;
-        let dir = p.parent().unwrap().to_path_buf();
-        std::fs::create_dir_all(&dir).map_err(e)?;
-        let tmp = dir.join(format!(".tmp-{}", rand::random::<u64>()));
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
+        let name = within(&f.file)
+            .map_err(|_| e(format!("{:?} is outside the state directory", f.file)))?;
+        let parent = name.parent().unwrap_or(Path::new(""));
+        self.dir.create_dirs(parent).map_err(e)?;
+        let tmp = parent.join(format!(".tmp-{}", rand::random::<u64>()));
+        let written = self
+            .dir
+            .create_new(&tmp)
             .and_then(|mut file| {
                 match &self.opts.key {
                     Some(k) => file.write_all(&seal_file(k, &f.bytes))?,
@@ -516,13 +498,13 @@ impl Store {
                 }
                 Ok(())
             })
-            .and_then(|()| std::fs::rename(&tmp, &p));
+            .and_then(|()| self.dir.rename(&tmp, name));
         if let Err(x) = written {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = self.dir.remove(&tmp);
             return Err(e(x));
         }
         if !self.opts.no_sync {
-            sync_dir(&dir).map_err(e)?;
+            self.dir.sync(parent).map_err(e)?;
         }
         Ok(())
     }
@@ -630,38 +612,54 @@ impl Store {
     }
 }
 
+/// Where the files are: a directory held open, or one opened by its path at each use.
+enum Root {
+    Path(PathBuf),
+    Dir(StateDir),
+}
+
 /// The files under the state directory, for an [`crate::protocols::katzenqt1::client::Executor`].
 pub struct StoreFiles {
-    dir: PathBuf,
+    root: Root,
     key: Option<Secret>,
 }
 
 impl StoreFiles {
-    /// The files under the state directory `dir`, sealed with `key` if the state is.
+    /// The files under the state directory at the path `dir`, sealed with `key` if the state is;
+    /// the directory is opened by its path each time a file is read or removed. See
+    /// [`StoreFiles::in_dir`] for one held open.
     pub fn new(dir: PathBuf, key: Option<Secret>) -> StoreFiles {
-        StoreFiles { dir, key }
+        StoreFiles { root: Root::Path(dir), key }
     }
 
-    fn path(&self, name: &str) -> std::io::Result<PathBuf> {
-        within(&self.dir, name)
+    /// The files under the state directory `dir`, held open, sealed with `key` if the state is.
+    pub fn in_dir(dir: StateDir, key: Option<Secret>) -> StoreFiles {
+        StoreFiles { root: Root::Dir(dir), key }
+    }
+
+    fn dir(&self) -> std::io::Result<StateDir> {
+        match &self.root {
+            Root::Path(p) => StateDir::open(p),
+            Root::Dir(d) => Ok(d.clone()),
+        }
     }
 }
 
-/// The file `name` names under `dir`, which it may not leave.
-fn within(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+/// `name` as a name under the state directory, which it may not leave.
+fn within(name: &str) -> std::io::Result<&Path> {
     let rel = Path::new(name);
-    if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+    if rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "outside the state directory",
         ));
     }
-    Ok(dir.join(rel))
+    Ok(rel)
 }
 
 impl Files for StoreFiles {
     fn read(&self, name: &str) -> std::io::Result<Vec<u8>> {
-        let kept = std::fs::read(self.path(name)?)?;
+        let kept = self.dir()?.read(within(name)?)?;
         let Some(k) = &self.key else { return Ok(kept) };
         let mut plain = open_file(k, &kept).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "sealed with another key, or changed")
@@ -670,7 +668,7 @@ impl Files for StoreFiles {
     }
 
     fn remove(&self, name: &str) -> std::io::Result<()> {
-        match std::fs::remove_file(self.path(name)?) {
+        match self.dir()?.remove(within(name)?) {
             Err(x) if x.kind() == std::io::ErrorKind::NotFound => Ok(()),
             r => r,
         }
@@ -679,43 +677,50 @@ impl Files for StoreFiles {
 
 impl Store {
     pub fn files(&self) -> StoreFiles {
-        StoreFiles::new(self.dir.clone(), self.opts.key.clone())
+        StoreFiles::in_dir(self.dir.clone(), self.opts.key.clone())
     }
 
-    /// Seal the unsealed state in `dir` with `key`, in place: the database becomes
-    /// `state.sealed`, each file beside it is sealed whole, and the unsealed database is written
-    /// over and removed. One cut short is finished by calling this again.
+    /// Seal the unsealed state in the directory at `dir` with `key`: [`Store::reseal_dir`] on the
+    /// directory, opened. Nothing to do if there is no directory.
     pub fn reseal(dir: &Path, key: Secret) -> Result<()> {
-        let (plain, marker) = (dir.join(PLAIN), dir.join(SEALING));
-        if plain.exists() {
-            write_in_place(&marker, b"", false).map_err(e)?;
+        match StateDir::open(dir) {
+            Ok(d) => Store::reseal_dir(&d, key),
+            Err(x) if x.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(x) => Err(e(x)),
+        }
+    }
+
+    /// Seal the unsealed state in `dir`, a directory already open, with `key`, in place: the
+    /// database becomes `state.sealed`, each file beside it is sealed whole, and the unsealed
+    /// database is written over and removed. One cut short is finished by calling this again.
+    pub fn reseal_dir(dir: &StateDir, key: Secret) -> Result<()> {
+        if dir.exists(PLAIN).map_err(e)? {
+            write_in_place_at(dir, Path::new(SEALING), b"", false).map_err(e)?;
             // Opened and closed, so that what is sealed is a database closed cleanly.
-            drop(Database::create(&plain).map_err(e)?);
-            let bytes = zeroize::Zeroizing::new(std::fs::read(&plain).map_err(e)?);
-            SealedFile::new(dir.join(SEALED), key.clone(), false, bytes)
+            drop(plain_db(dir, false)?);
+            let bytes = zeroize::Zeroizing::new(dir.read(PLAIN).map_err(e)?);
+            SealedFile::new(dir.clone(), SEALED, key.clone(), false, bytes)
                 .save()
                 .map_err(e)?;
         }
-        if !marker.exists() {
+        if !dir.exists(SEALING).map_err(e)? {
             return Ok(());
         }
-        let mut names = Vec::new();
-        tree(dir, "", &mut names).map_err(e)?;
-        for name in names {
+        for name in dir.files().map_err(e)? {
             if [PLAIN, SEALED, SEALING].contains(&name.as_str()) || name.ends_with(".tmp") {
                 continue;
             }
-            let p = dir.join(&name);
-            let kept = zeroize::Zeroizing::new(std::fs::read(&p).map_err(e)?);
+            let kept = zeroize::Zeroizing::new(dir.read(&name).map_err(e)?);
             if !is_sealed(&kept) {
-                write_in_place(&p, &seal_file(&key, &kept), false).map_err(e)?;
+                write_in_place_at(dir, Path::new(&name), &seal_file(&key, &kept), false)
+                    .map_err(e)?;
             }
         }
-        if plain.exists() {
-            wipe(&plain).map_err(e)?;
+        if dir.exists(PLAIN).map_err(e)? {
+            wipe(dir, PLAIN).map_err(e)?;
         }
-        std::fs::remove_file(&marker).map_err(e)?;
-        sync_dir(dir).map_err(e)?;
+        dir.remove(SEALING).map_err(e)?;
+        dir.sync("").map_err(e)?;
         Ok(())
     }
 }

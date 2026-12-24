@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::protocols::katzenqt1::client::exec::{Executor, Outcome};
 use crate::protocols::katzenqt1::client::exec::Files;
+use crate::protocols::katzenqt1::client::state_dir::StateDir;
 use crate::protocols::katzenqt1::client::store::{Options, Store, StoreError, StoreFiles};
 use crate::secret::Secret;
 use zeroize::Zeroizing;
@@ -332,8 +333,16 @@ fn line_of(c: &Chat, l: &Line) -> LineView {
 impl Client {
     /// Load the state in `cfg.state_dir` and carry on with whatever was under way.
     pub async fn open<B: Backend>(cfg: Config, backend: B) -> Result<Client> {
-        let mut st = Store::open(
-            &cfg.state_dir,
+        let dir = StateDir::create(&cfg.state_dir).map_err(|e| ClientError::Store(e.to_string()))?;
+        Client::open_dir(dir, cfg, backend).await
+    }
+
+    /// [`Client::open`] with the state directory already open as `dir`: every file of the state
+    /// is reached through it, and `cfg.state_dir` only says where it is, for
+    /// [`Client::file_path`].
+    pub async fn open_dir<B: Backend>(dir: StateDir, cfg: Config, backend: B) -> Result<Client> {
+        let mut st = Store::open_dir(
+            dir,
             Options {
                 no_sync: cfg.no_sync,
                 key: cfg.key,

@@ -38,6 +38,8 @@ indexmap = { version = "2", optional = true }
 memsec = { version = "0.7", default-features = false }
 rand = { version = "0.8", optional = true }
 redb = { version = "2", optional = true }
+# The state directory held open, its files reached through its descriptor: `openat` and the rest.
+rustix = { version = "1", features = ["fs"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_cbor = { version = "0.11", optional = true }
 serde_json = { version = "1", features = ["arbitrary_precision"], optional = true }
@@ -75,7 +77,7 @@ serde_json = { version = "1", features = ["arbitrary_precision"] }
 default = ["std"]
 # Everything but the sans-io katzenqt1 core (`protocols::katzenqt1::{engine, member, wire}`):
 # its client, the transports, services, CLIs.
-std = ["dep:katzenpost_thin_client", "base64/std", "blake2/std", "dep:chacha20poly1305", "dep:ciborium", "dep:clap", "dep:env_logger", "dep:hkdf", "dep:log", "dep:subtle", "dep:thiserror", "dep:tokio-util", "dep:ed25519-dalek", "dep:falcon-rs", "dep:libc", "dep:indexmap", "memsec/default", "dep:rand", "dep:redb", "dep:serde", "dep:serde_cbor", "trace", "sha2/std", "dep:sha3", "dep:tempfile", "dep:tokio", "dep:yrs"]
+std = ["dep:katzenpost_thin_client", "base64/std", "blake2/std", "dep:chacha20poly1305", "dep:ciborium", "dep:clap", "dep:env_logger", "dep:hkdf", "dep:log", "dep:subtle", "dep:thiserror", "dep:tokio-util", "dep:ed25519-dalek", "dep:falcon-rs", "dep:libc", "dep:indexmap", "memsec/default", "dep:rand", "dep:redb", "dep:rustix", "dep:serde", "dep:serde_cbor", "trace", "sha2/std", "dep:sha3", "dep:tempfile", "dep:tokio", "dep:yrs"]
 # katzenqt's trace format, `protocols::katzenqt1::member::trace`, and its replays.
 trace = ["dep:serde_json", "dep:hex"]
 # BACAP's sealing and opening of boxes and contact vouchers, `protocols::katzenqt1::boxes`, with hpqc.
