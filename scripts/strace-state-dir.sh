@@ -5,7 +5,9 @@
 # none of them is given a name of more than one component.
 set -eu
 cd "$(dirname "$0")/../rust"
-bin=$(cargo test --release --test katzenqt1_client_state_dir --no-run 2>&1 | sed -n 's/.*Executable .*(\(.*\)).*/\1/p')
+# The test binary, from cargo's JSON messages: its human output may be coloured, as in CI.
+bin=$(cargo test --release --test katzenqt1_client_state_dir --no-run --message-format=json \
+    | grep '"name":"katzenqt1_client_state_dir"' | grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4)
 [ -x "$bin" ] || { echo "no test binary: $bin"; exit 1; }
 out=${TMPDIR:-/tmp}/strace-state-dir.txt
 strace -f -qq -o "$out" -e trace=openat,openat2,statx,newfstatat,renameat,renameat2,unlinkat,mkdirat "$bin" --test-threads=1
@@ -34,4 +36,8 @@ check "no name of more than one component through a directory" "$at\"[^\"]*/"
 for c in openat2 statx newfstatat renameat renameat2 unlinkat mkdirat; do
     echo "$c through a directory: $(grep -cE "^[0-9]+ +$c\([0-9]+, " "$out" || true)"
 done
+echo "--- flags observed on openat2:"
+grep -oE '^[0-9]+ +openat2\([0-9]+, "[^"]*", \{[^}]*\}' "$out" | sed -E 's/^[0-9]+ +openat2\([0-9]+, "[^"]*", //' | sort | uniq -c
+echo "--- flags observed on stats through a directory:"
+grep -E '^[0-9]+ +(statx|newfstatat)\([0-9]+, "[^"]' "$out" | grep -oE 'AT_[A-Z_|]+' | sort | uniq -c
 exit $fail
