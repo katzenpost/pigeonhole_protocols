@@ -10,7 +10,7 @@ use std::path::Path;
 use pigeonhole_protocols::protocols::katzenqt1::client::Files;
 use pigeonhole_protocols::protocols::katzenqt1::client::sealed_file::{MAGIC, write_in_place_at};
 use pigeonhole_protocols::protocols::katzenqt1::client::state_dir::StateDir;
-use pigeonhole_protocols::protocols::katzenqt1::client::store::{Options, Store, StoreError};
+use pigeonhole_protocols::protocols::katzenqt1::client::store::{Options, Store, StoreError, StoreFiles};
 use pigeonhole_protocols::protocols::katzenqt1::engine::{
     Changes, Chat, FileWrite, Line, State, StepResult,
 };
@@ -171,4 +171,191 @@ fn in_capability_mode_the_state_works_through_its_directory() {
     assert!(said.contains("1 passed"), "the child ran no test: {said}");
     assert!(std::fs::read(at.join("state.sealed")).unwrap().starts_with(MAGIC));
     assert_eq!(std::fs::read(at.join("notes")).unwrap(), b"kept");
+}
+
+/// Symbolic links under the state directory, each set to reach something outside it: none is
+/// followed, and what is outside is neither read nor written.
+mod symlinks {
+    use super::*;
+    use pigeonhole_protocols::protocols::katzenqt1::client::state_dir::is_symlink_refused;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    const OUTSIDE: &[u8] = b"outside the state directory";
+
+    /// A state directory, and beside it a directory `outside` holding the file `secret`.
+    struct Setup {
+        _root: tempfile::TempDir,
+        at: PathBuf,
+        outside: PathBuf,
+        dir: StateDir,
+    }
+
+    fn setup() -> Setup {
+        let root = tmp();
+        let (at, outside) = (root.path().join("state"), root.path().join("outside"));
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret"), OUTSIDE).unwrap();
+        let dir = StateDir::create(&at).unwrap();
+        Setup { _root: root, at, outside, dir }
+    }
+
+    impl Setup {
+        /// Nothing outside was written: `secret` is all there is there, as it was.
+        fn untouched(&self) {
+            let mut names: Vec<_> = std::fs::read_dir(&self.outside)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["secret"]);
+            assert_eq!(std::fs::read(self.outside.join("secret")).unwrap(), OUTSIDE);
+        }
+    }
+
+    fn refused<T: std::fmt::Debug>(r: std::io::Result<T>) {
+        match r {
+            Err(x) => assert!(is_symlink_refused(&x), "not refused as a link: {x}"),
+            Ok(v) => panic!("followed a link: {v:?}"),
+        }
+    }
+
+    /// Every way a file of the state is reached, on a link at `name`: none follows it.
+    fn none_follow(s: &Setup, name: &str) {
+        refused(s.dir.read(name));
+        refused(s.dir.exists(name));
+        refused(s.dir.len(name));
+        refused(s.dir.write_over(name));
+        refused(s.dir.read_write(name));
+        assert!(s.dir.create_new(name).is_err());
+        let files = StoreFiles::in_dir(s.dir.clone(), None);
+        refused(files.read(name));
+        s.untouched();
+    }
+
+    #[test]
+    fn a_link_to_an_absolute_path_outside() {
+        let s = setup();
+        symlink(s.outside.join("secret"), s.at.join("abs")).unwrap();
+        none_follow(&s, "abs");
+        // Written in place, the link is replaced; what it pointed at is not written.
+        write_in_place_at(&s.dir, Path::new("abs"), b"in place", false).unwrap();
+        assert_eq!(std::fs::read(s.at.join("abs")).unwrap(), b"in place");
+        assert!(!std::fs::symlink_metadata(s.at.join("abs")).unwrap().is_symlink());
+        s.untouched();
+    }
+
+    #[test]
+    fn a_relative_link_up_and_out() {
+        let s = setup();
+        symlink("../outside/secret", s.at.join("rel")).unwrap();
+        none_follow(&s, "rel");
+        // Removed, the link goes, and not what it points at.
+        s.dir.remove("rel").unwrap();
+        s.untouched();
+    }
+
+    #[test]
+    fn a_dangling_link() {
+        let s = setup();
+        symlink(s.outside.join("made"), s.at.join("dangling")).unwrap();
+        none_follow(&s, "dangling");
+        assert!(!s.outside.join("made").exists());
+    }
+
+    /// The state file a link to a whole sealed state outside, that would open with the key: the
+    /// store does not open it.
+    #[test]
+    fn a_linked_state_file() {
+        let s = setup();
+        {
+            let mut st = Store::open(&s.outside, opts(Some(key()))).unwrap();
+            fill(&mut st);
+        }
+        let kept = std::fs::read(s.outside.join("state.sealed")).unwrap();
+        symlink(s.outside.join("state.sealed"), s.at.join("state.sealed")).unwrap();
+        match Store::open_dir(s.dir.clone(), opts(Some(key()))) {
+            Err(StoreError::Other(x)) => assert!(x.contains("symbolic link"), "{x}"),
+            Err(x) => panic!("{x}"),
+            Ok(_) => panic!("opened the state outside"),
+        }
+        assert_eq!(std::fs::read(s.outside.join("state.sealed")).unwrap(), kept);
+        // Unsealed, the database is not opened through a link either.
+        let plain = setup();
+        symlink(plain.outside.join("secret"), plain.at.join("state.redb")).unwrap();
+        assert!(Store::open_dir(plain.dir.clone(), opts(None)).is_err());
+        plain.untouched();
+    }
+
+    /// A link planted where the temporary file of a write in place goes: the link is removed and
+    /// the file made in its place, and what it pointed at is not written.
+    #[test]
+    fn a_link_planted_at_the_temporary_name() {
+        let s = setup();
+        symlink(s.outside.join("secret"), s.at.join("state.sealed.tmp")).unwrap();
+        assert!(s.dir.create_new("state.sealed.tmp").is_err());
+        s.untouched();
+        let mut st = Store::open_dir(s.dir.clone(), opts(Some(key()))).unwrap();
+        fill(&mut st);
+        drop(st);
+        assert!(std::fs::read(s.at.join("state.sealed")).unwrap().starts_with(MAGIC));
+        assert!(!s.at.join("state.sealed.tmp").exists());
+        s.untouched();
+    }
+
+    /// A directory under the state a link to one outside: nothing is written into it, made in it,
+    /// read from it or listed from it.
+    #[test]
+    fn a_linked_subdirectory() {
+        let s = setup();
+        symlink(&s.outside, s.at.join("attachments")).unwrap();
+        let mut st = Store::open_dir(s.dir.clone(), opts(None)).unwrap();
+        let state = State { me: "alice".into(), chats: Vec::new() };
+        let r = StepResult {
+            files: vec![FileWrite { file: ATTACHMENT.into(), bytes: FILE.to_vec() }],
+            ..StepResult::default()
+        };
+        match st.commit(&state, &r) {
+            Err(StoreError::Other(x)) => assert!(x.contains("symbolic link"), "{x}"),
+            r => panic!("{r:?}"),
+        }
+        refused(s.dir.read("attachments/secret"));
+        refused(s.dir.create_dirs("attachments/g"));
+        refused(write_in_place_at(&s.dir, Path::new("attachments/new"), b"x", false));
+        refused(s.dir.remove("attachments/secret"));
+        refused(s.dir.rename("attachments/secret", "taken"));
+        refused(s.dir.sync("attachments"));
+        refused(st.files().read("attachments/secret"));
+        assert_eq!(st.files().remove("attachments/secret").map_err(|x| is_symlink_refused(&x)), Err(true));
+        drop(st);
+        // Listed, the link is a name, not a directory walked into; sealing the state does not
+        // read through it.
+        assert!(s.dir.files().unwrap().contains(&"attachments".to_string()));
+        assert!(Store::reseal_dir(&s.dir, key()).is_err());
+        s.untouched();
+    }
+
+    /// A file, then a link swapped in for it between one use and the next: the next is refused.
+    /// And a directory swapped for a link the same way.
+    #[test]
+    fn a_link_swapped_in_after_a_check() {
+        let s = setup();
+        std::fs::write(s.at.join("f"), b"inside").unwrap();
+        assert!(s.dir.exists("f").unwrap());
+        assert_eq!(s.dir.len("f").unwrap(), 6);
+        std::fs::remove_file(s.at.join("f")).unwrap();
+        symlink(s.outside.join("secret"), s.at.join("f")).unwrap();
+        refused(s.dir.read("f"));
+        refused(s.dir.write_over("f"));
+        s.untouched();
+
+        s.dir.create_dirs("a/b").unwrap();
+        assert!(s.dir.exists("a/b").unwrap());
+        std::fs::remove_dir(s.at.join("a/b")).unwrap();
+        std::fs::remove_dir(s.at.join("a")).unwrap();
+        symlink(&s.outside, s.at.join("a")).unwrap();
+        refused(write_in_place_at(&s.dir, Path::new("a/b/f"), b"x", false));
+        refused(s.dir.create_dirs("a/b"));
+        s.untouched();
+    }
 }

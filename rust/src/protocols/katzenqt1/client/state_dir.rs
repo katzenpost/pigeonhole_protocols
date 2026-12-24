@@ -5,7 +5,17 @@
 //! file system given up, as under Capsicum's capability mode, and the state still works.
 //!
 //! Every name is relative to the directory and may not leave it: a name with a root, a `..` or a
-//! `.` in it is refused.
+//! `.` in it is refused. Nor is any symbolic link under the directory followed: a name is
+//! walked one component at a time, so that each call is given a single component under a
+//! directory descriptor. Each directory on the way is opened from the last, and the last
+//! component opened, with `O_NOFOLLOW`; on Linux by `openat2` with `RESOLVE_BENEATH |
+//! RESOLVE_NO_SYMLINKS` too, with nothing opened if the kernel has no `openat2`, and on FreeBSD
+//! with `O_RESOLVE_BENEATH` too. Stats are `AT_SYMLINK_NOFOLLOW`, and renames and removals of
+//! a last component never follow it.
+//! A link met on the way is an error, [`is_symlink_refused`], whatever it points at; renaming
+//! over a link or removing one replaces or removes the link itself, never what it points at.
+//! Only the directory itself, when [`StateDir::open`] opens it by its path, may be reached
+//! through a link.
 
 use std::ffi::OsStr;
 use std::io::Read;
@@ -24,6 +34,17 @@ fn outside() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, "outside the state directory")
 }
 
+const SYMLINK: &str = "a symbolic link in the state directory, which is not followed";
+
+fn symlink(name: &Path) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{}: {SYMLINK}", name.display()))
+}
+
+/// Whether `x` is the error for a symbolic link met under the state directory.
+pub fn is_symlink_refused(x: &std::io::Error) -> bool {
+    x.kind() == std::io::ErrorKind::InvalidInput && x.to_string().ends_with(SYMLINK)
+}
+
 /// `name`, if it names something under the directory without leaving it.
 fn checked(name: &Path) -> std::io::Result<&Path> {
     if name.as_os_str().is_empty() || name.components().any(|c| !matches!(c, Component::Normal(_))) {
@@ -40,6 +61,65 @@ fn is_dir(fd: BorrowedFd<'_>) -> std::io::Result<()> {
 }
 
 const DIR: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+
+/// The one component `c` under `at`, opened with `flags`, not following a link: on Linux by
+/// `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` as well as `O_NOFOLLOW`, and nothing
+/// opened if the kernel has no `openat2`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_step(at: BorrowedFd<'_>, c: &OsStr, flags: OFlags, mode: Mode) -> rustix::io::Result<OwnedFd> {
+    use rustix::fs::ResolveFlags;
+    let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS;
+    rustix::fs::openat2(at, c, flags | OFlags::NOFOLLOW | OFlags::CLOEXEC, mode, resolve)
+}
+
+/// The one component `c` under `at`, opened with `flags` and `O_NOFOLLOW`, and on FreeBSD
+/// `O_RESOLVE_BENEATH` as well.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn open_step(at: BorrowedFd<'_>, c: &OsStr, flags: OFlags, mode: Mode) -> rustix::io::Result<OwnedFd> {
+    let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(target_os = "freebsd")]
+    let flags = flags | OFlags::RESOLVE_BENEATH;
+    rustix::fs::openat(at, c, flags, mode)
+}
+
+/// `c` under `at` opened by [`open_step`]; a link there is refused as one, under whichever error
+/// the system gives for it (`ELOOP` on Linux, `EMLINK` on FreeBSD).
+fn open_nofollow(
+    at: BorrowedFd<'_>,
+    c: &OsStr,
+    flags: OFlags,
+    mode: Mode,
+    name: &Path,
+) -> std::io::Result<OwnedFd> {
+    match open_step(at, c, flags, mode) {
+        Ok(fd) => Ok(fd),
+        Err(Errno::NOSYS) => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "openat2 is not available, and the state directory is not opened without it",
+        )),
+        Err(x @ (Errno::LOOP | Errno::MLINK | Errno::NOTDIR)) => {
+            match rustix::fs::statat(at, c, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
+                    Err(symlink(name))
+                }
+                _ => Err(x.into()),
+            }
+        }
+        Err(x) => Err(x.into()),
+    }
+}
+
+/// A directory reached under the state directory, or the state directory itself.
+struct At<'a> {
+    root: BorrowedFd<'a>,
+    sub: Option<OwnedFd>,
+}
+
+impl AsFd for At<'_> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.sub.as_ref().map_or(self.root, |d| d.as_fd())
+    }
+}
 
 impl StateDir {
     /// The directory at `path`, made first if it is not there. This is the one step that names a
@@ -63,16 +143,63 @@ impl StateDir {
         Ok(StateDir(Arc::new(fd)))
     }
 
-    /// The file `name` opened with `flags`, made with `mode` if `flags` say so.
+    /// The directory `dirs` lead to, each opened from the last without following a link, and
+    /// made first if `make`; `name` is what they are part of, for errors.
+    fn descend<'a>(
+        &self,
+        dirs: impl IntoIterator<Item = &'a OsStr>,
+        make: bool,
+        name: &Path,
+    ) -> std::io::Result<At<'_>> {
+        let mut at = At { root: self.0.as_fd(), sub: None };
+        for c in dirs {
+            if make {
+                match rustix::fs::mkdirat(&at, c, Mode::from_bits_truncate(0o777)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(x) => return Err(x.into()),
+                }
+            }
+            at.sub = Some(open_nofollow(at.as_fd(), c, DIR, Mode::empty(), name)?);
+        }
+        Ok(at)
+    }
+
+    /// The directory `name` is in, reached without following a link, and its last component.
+    fn split<'n>(&self, name: &'n Path) -> std::io::Result<(At<'_>, &'n OsStr)> {
+        let name = checked(name)?;
+        let mut cs: Vec<&OsStr> = name.components().map(|c| c.as_os_str()).collect();
+        let last = cs.pop().ok_or_else(outside)?;
+        Ok((self.descend(cs, false, name)?, last))
+    }
+
+    /// The file `name` opened with `flags`, made with `mode` if `flags` say so; a link is not
+    /// followed, nor made through.
     fn file(&self, name: &Path, flags: OFlags, mode: Mode) -> std::io::Result<std::fs::File> {
-        let fd = rustix::fs::openat(&*self.0, checked(name)?, flags | OFlags::CLOEXEC, mode)?;
-        Ok(std::fs::File::from(fd))
+        let (at, last) = self.split(name)?;
+        Ok(std::fs::File::from(open_nofollow(at.as_fd(), last, flags, mode, name)?))
     }
 
     /// The directory `name` under this one, or this one if `name` is empty.
     fn sub(&self, name: &Path) -> std::io::Result<OwnedFd> {
-        let name = if name.as_os_str().is_empty() { Path::new(".") } else { checked(name)? };
-        Ok(rustix::fs::openat(&*self.0, name, DIR, Mode::empty())?)
+        if name.as_os_str().is_empty() {
+            return open_nofollow(self.0.as_fd(), OsStr::new("."), DIR, Mode::empty(), name);
+        }
+        let name = checked(name)?;
+        let at = self.descend(name.components().map(|c| c.as_os_str()), false, name)?;
+        match at.sub {
+            Some(fd) => Ok(fd),
+            None => Err(outside()),
+        }
+    }
+
+    /// What is named `name`, not following a link; a link is refused.
+    fn stat(&self, name: &Path) -> std::io::Result<rustix::fs::Stat> {
+        let (at, last) = self.split(name)?;
+        let st = rustix::fs::statat(&at, last, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(st.st_mode) == FileType::Symlink {
+            return Err(symlink(name));
+        }
+        Ok(st)
     }
 
     /// All of the file `name`.
@@ -82,23 +209,23 @@ impl StateDir {
         Ok(out)
     }
 
-    /// Whether there is anything named `name`.
+    /// Whether there is anything named `name`; a link there is refused, not taken for what it
+    /// points at.
     pub fn exists(&self, name: impl AsRef<Path>) -> std::io::Result<bool> {
-        match rustix::fs::statat(&*self.0, checked(name.as_ref())?, AtFlags::empty()) {
+        match self.stat(name.as_ref()) {
             Ok(_) => Ok(true),
-            Err(Errno::NOENT) => Ok(false),
-            Err(x) => Err(x.into()),
+            Err(x) if x.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(x) => Err(x),
         }
     }
 
     /// The length of the file `name`.
     pub fn len(&self, name: impl AsRef<Path>) -> std::io::Result<u64> {
-        let st = rustix::fs::statat(&*self.0, checked(name.as_ref())?, AtFlags::empty())?;
-        Ok(st.st_size as u64)
+        Ok(self.stat(name.as_ref())?.st_size as u64)
     }
 
     /// A new file `name`, for writing, readable and writable by its owner only; it may not be
-    /// there already.
+    /// there already, not even as a link.
     pub fn create_new(&self, name: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
         self.file(name.as_ref(), flags, Mode::from_bits_truncate(0o600))
@@ -116,15 +243,17 @@ impl StateDir {
         self.file(name.as_ref(), OFlags::WRONLY, Mode::empty())
     }
 
-    /// Rename `from` to `to`, in place of any file `to` there was.
+    /// Rename `from` to `to`, in place of anything `to` there was, a link too.
     pub fn rename(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<()> {
-        let (from, to) = (checked(from.as_ref())?, checked(to.as_ref())?);
-        Ok(rustix::fs::renameat(&*self.0, from, &*self.0, to)?)
+        let (fa, fl) = self.split(from.as_ref())?;
+        let (ta, tl) = self.split(to.as_ref())?;
+        Ok(rustix::fs::renameat(&fa, fl, &ta, tl)?)
     }
 
-    /// Remove the file `name`.
+    /// Remove the file `name`; a link is removed itself.
     pub fn remove(&self, name: impl AsRef<Path>) -> std::io::Result<()> {
-        Ok(rustix::fs::unlinkat(&*self.0, checked(name.as_ref())?, AtFlags::empty())?)
+        let (at, last) = self.split(name.as_ref())?;
+        Ok(rustix::fs::unlinkat(&at, last, AtFlags::empty())?)
     }
 
     /// Make the directory `name` and those it is under, as need be; nothing if `name` is empty.
@@ -133,14 +262,8 @@ impl StateDir {
         if name.as_os_str().is_empty() {
             return Ok(());
         }
-        let mut at = std::path::PathBuf::new();
-        for c in checked(name)?.components() {
-            at.push(c);
-            match rustix::fs::mkdirat(&*self.0, &at, Mode::from_bits_truncate(0o777)) {
-                Ok(()) | Err(Errno::EXIST) => {}
-                Err(x) => return Err(x.into()),
-            }
-        }
+        let name = checked(name)?;
+        self.descend(name.components().map(|c| c.as_os_str()), true, name)?;
         Ok(())
     }
 
@@ -162,42 +285,45 @@ impl StateDir {
         Ok(f)
     }
 
-    /// The files under the directory, at any depth, by their names relative to it.
+    /// The files under the directory, at any depth, by their names relative to it. A link is
+    /// listed as a file, not followed; reading it is refused.
     pub fn files(&self) -> std::io::Result<Vec<String>> {
         let mut out = Vec::new();
-        self.walk(self.sub(Path::new(""))?, "", &mut out)?;
+        walk(self.sub(Path::new(""))?, "", &mut out)?;
         Ok(out)
     }
+}
 
-    fn walk(&self, dir: OwnedFd, rel: &str, out: &mut Vec<String>) -> std::io::Result<()> {
-        let mut subs = Vec::new();
-        for x in rustix::fs::Dir::new(dir)? {
-            let x = x?;
-            let name = x.file_name().to_bytes();
-            if name == b"." || name == b".." {
-                continue;
-            }
-            let name = String::from_utf8_lossy(name);
-            let name = if rel.is_empty() { name.into_owned() } else { format!("{rel}/{name}") };
-            let kind = match x.file_type() {
-                FileType::Unknown => {
-                    let st = rustix::fs::statat(&*self.0, Path::new(&name), AtFlags::SYMLINK_NOFOLLOW)?;
-                    FileType::from_raw_mode(st.st_mode)
-                }
-                k => k,
-            };
-            if kind == FileType::Directory {
-                subs.push(name);
-            } else {
-                out.push(name);
-            }
+/// The files under `dir`, whose name is `rel`.
+fn walk(dir: OwnedFd, rel: &str, out: &mut Vec<String>) -> std::io::Result<()> {
+    let mut subs = Vec::new();
+    // A descriptor of its own for the listing, so that the walk opens nothing by name to list.
+    for x in rustix::fs::Dir::new(rustix::io::dup(&dir)?)? {
+        let x = x?;
+        let c = x.file_name().to_bytes();
+        if c == b"." || c == b".." {
+            continue;
         }
-        for name in subs {
-            let fd = self.sub(Path::new(&name))?;
-            self.walk(fd, &name, out)?;
+        let c = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(c).to_owned();
+        let kind = match x.file_type() {
+            FileType::Unknown => {
+                FileType::from_raw_mode(rustix::fs::statat(&dir, &c, AtFlags::SYMLINK_NOFOLLOW)?.st_mode)
+            }
+            k => k,
+        };
+        let s = c.to_string_lossy();
+        let name = if rel.is_empty() { s.into_owned() } else { format!("{rel}/{s}") };
+        if kind == FileType::Directory {
+            subs.push((c, name));
+        } else {
+            out.push(name);
         }
-        Ok(())
     }
+    for (c, name) in subs {
+        let fd = open_nofollow(dir.as_fd(), &c, DIR, Mode::empty(), Path::new(&name))?;
+        walk(fd, &name, out)?;
+    }
+    Ok(())
 }
 
 impl AsFd for StateDir {
