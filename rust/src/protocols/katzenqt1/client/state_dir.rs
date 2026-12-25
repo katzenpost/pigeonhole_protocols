@@ -71,6 +71,8 @@ const DIR: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::CLOEXE
 const FILE_MODE: Mode = Mode::from_bits_truncate(0o600);
 /// The mode of a directory of the state: its owner's alone.
 const DIR_MODE: Mode = Mode::from_bits_truncate(0o700);
+/// [`DIR_MODE`] as [`std::os::unix::fs::DirBuilderExt::mode`] takes it, a `u32` everywhere.
+const DIR_BITS: u32 = 0o700;
 
 /// Whether a mode lets anyone in but the owner.
 fn others_let_in(mode: impl Into<u32>) -> bool {
@@ -156,7 +158,7 @@ impl StateDir {
         if let Some(up) = path.parent().filter(|up| !up.as_os_str().is_empty()) {
             std::fs::create_dir_all(up)?;
         }
-        match std::fs::DirBuilder::new().mode(DIR_MODE.bits().into()).create(path) {
+        match std::fs::DirBuilder::new().mode(DIR_BITS).create(path) {
             Err(x) if x.kind() == std::io::ErrorKind::AlreadyExists => {}
             r => r?,
         }
