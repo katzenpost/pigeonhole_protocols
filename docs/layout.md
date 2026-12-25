@@ -46,6 +46,9 @@ and `discovery`. The services built on them:
   its client (`go/clients/motd`, `go/cmd/motd`).
 - `gemini`, a Gemini gateway in Go (`go/services/gemini`, `go/cmd/pigeonhole-gemini-service`),
   and its client (`go/clients/gemini`, `go/cmd/pigeonhole-gemini`).
+- `git`, a read-only-by-default Git service (`go/services/git`, `go/cmd/pigeonhole-git-daemon`)
+  and Git remote helper (`go/clients/git`, `go/cmd/git-remote-pigeonhole`), documented in
+  [`pigeonhole-git`](pigeonhole-git.md).
 - `go/cmd/pigeonhole-echo`, an echo service, and `go/cmd/pigeonhole-voucher`, which lists the
   directory and routes a voucher to a service.
 

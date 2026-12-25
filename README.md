@@ -46,6 +46,7 @@ Each runs through a Katzenpost client daemon.
 | [zulip-bridge](rust/src/services/zulip/README.md) | joins a group to a Zulip stream | see its README |
 | [status-bot](docs/status-bot.md) | reports on the mixnet | `status-bot --data-dir status-bot` |
 | [pigeonhole-gemini](go/cmd/pigeonhole-gemini) | fetches Gemini capsules through a [Pigeonhole gateway](go/cmd/pigeonhole-gemini-service) | `pigeonhole-gemini SERVICE_ID gemini://example.org/` |
+| [pigeonhole-git](docs/pigeonhole-git.md) | serves Git repositories and clones them through a [Git remote helper](go/cmd/git-remote-pigeonhole) | `git clone pigeonhole://SERVICE_ID/repo.git` |
 
 The Gemini gateway pins a capsule's TLS public key (`SubjectPublicKeyInfo`) on first contact,
 keyed by `host:port` as typed (reaching the same host by name and by IP creates separate pins), in
