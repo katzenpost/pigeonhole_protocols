@@ -378,8 +378,10 @@ impl Store {
 
     /// Open the state in `dir`, a directory already open. Nothing after names a path: every file
     /// of the state is reached through `dir`, so a caller may open it and then give up its other
-    /// access to the file system.
+    /// access to the file system. The directory and all under it are made their owner's alone,
+    /// as [`StateDir::owner_only`] makes them.
     pub fn open_dir(dir: StateDir, opts: Options) -> Result<Store> {
+        dir.owner_only().map_err(e)?;
         let has = |name| dir.exists(name).map_err(e);
         let (db, sealed) = match &opts.key {
             None if has(SEALED)? || has(SEALING)? => {
@@ -694,6 +696,7 @@ impl Store {
     /// database becomes `state.sealed`, each file beside it is sealed whole, and the unsealed
     /// database is written over and removed. One cut short is finished by calling this again.
     pub fn reseal_dir(dir: &StateDir, key: Secret) -> Result<()> {
+        dir.owner_only().map_err(e)?;
         if dir.exists(PLAIN).map_err(e)? {
             write_in_place_at(dir, Path::new(SEALING), b"", false).map_err(e)?;
             // Opened and closed, so that what is sealed is a database closed cleanly.

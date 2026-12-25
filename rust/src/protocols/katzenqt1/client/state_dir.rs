@@ -16,6 +16,11 @@
 //! over a link or removing one replaces or removes the link itself, never what it points at.
 //! Only the directory itself, when [`StateDir::open`] opens it by its path, may be reached
 //! through a link.
+//!
+//! What the state keeps is its owner's alone: each file is made readable and writable by its
+//! owner only, and each directory usable by its owner only, whatever the umask, and
+//! [`StateDir::owner_only`] takes away from the directory and what is under it any access that
+//! others have been given.
 
 use std::ffi::OsStr;
 use std::io::Read;
@@ -61,6 +66,27 @@ fn is_dir(fd: BorrowedFd<'_>) -> std::io::Result<()> {
 }
 
 const DIR: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+
+/// The mode of a file of the state: its owner's to read and write, no one else's.
+const FILE_MODE: Mode = Mode::from_bits_truncate(0o600);
+/// The mode of a directory of the state: its owner's alone.
+const DIR_MODE: Mode = Mode::from_bits_truncate(0o700);
+/// [`DIR_MODE`] as [`std::os::unix::fs::DirBuilderExt::mode`] takes it, a `u32` everywhere.
+const DIR_BITS: u32 = 0o700;
+
+/// Whether a mode lets anyone in but the owner.
+fn others_let_in(mode: impl Into<u32>) -> bool {
+    mode.into() & 0o077 != 0
+}
+
+/// What `fd` is open on, made `mode` if it lets anyone in but its owner; by the descriptor, not
+/// a name, so it is the very file that was opened.
+fn tighten(fd: BorrowedFd<'_>, mode: Mode) -> std::io::Result<()> {
+    if others_let_in(rustix::fs::fstat(fd)?.st_mode) {
+        rustix::fs::fchmod(fd, mode)?;
+    }
+    Ok(())
+}
 
 /// The one component `c` under `at`, opened with `flags`, not following a link: on Linux by
 /// `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` as well as `O_NOFOLLOW`, and nothing
@@ -124,8 +150,18 @@ impl AsFd for At<'_> {
 impl StateDir {
     /// The directory at `path`, made first if it is not there. This is the one step that names a
     /// path; see [`StateDir::from_fd`] for a directory opened by the caller.
+    /// The directory, if it is made, is its owner's alone; those it is under, made as need be,
+    /// are made as [`std::fs::create_dir_all`] makes them.
     pub fn create(path: impl AsRef<Path>) -> std::io::Result<StateDir> {
-        std::fs::create_dir_all(path.as_ref())?;
+        use std::os::unix::fs::DirBuilderExt;
+        let path = path.as_ref();
+        if let Some(up) = path.parent().filter(|up| !up.as_os_str().is_empty()) {
+            std::fs::create_dir_all(up)?;
+        }
+        match std::fs::DirBuilder::new().mode(DIR_BITS).create(path) {
+            Err(x) if x.kind() == std::io::ErrorKind::AlreadyExists => {}
+            r => r?,
+        }
         StateDir::open(path)
     }
 
@@ -154,7 +190,7 @@ impl StateDir {
         let mut at = At { root: self.0.as_fd(), sub: None };
         for c in dirs {
             if make {
-                match rustix::fs::mkdirat(&at, c, Mode::from_bits_truncate(0o777)) {
+                match rustix::fs::mkdirat(&at, c, DIR_MODE) {
                     Ok(()) | Err(Errno::EXIST) => {}
                     Err(x) => return Err(x.into()),
                 }
@@ -228,14 +264,25 @@ impl StateDir {
     /// there already, not even as a link.
     pub fn create_new(&self, name: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
-        self.file(name.as_ref(), flags, Mode::from_bits_truncate(0o600))
+        self.file(name.as_ref(), flags, FILE_MODE)
     }
 
-    /// The file `name` for reading and writing, made if it is not there, as
-    /// [`std::fs::OpenOptions`] makes one.
+    /// The file `name` for reading and writing, made if it is not there; readable and writable by
+    /// its owner only, made so if it was there and let others in.
     pub fn read_write(&self, name: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
         let flags = OFlags::RDWR | OFlags::CREATE;
-        self.file(name.as_ref(), flags, Mode::from_bits_truncate(0o666))
+        let f = self.file(name.as_ref(), flags, FILE_MODE)?;
+        tighten(f.as_fd(), FILE_MODE)?;
+        Ok(f)
+    }
+
+    /// Take away any access others have to the directory, and to each directory and file under
+    /// it: a directory becomes its owner's alone and a file its owner's to read and write. Each
+    /// is changed through a descriptor opened on it, the directory itself through the one held;
+    /// a link is neither followed nor changed, nor is anything that is not a file or directory.
+    pub fn owner_only(&self) -> std::io::Result<()> {
+        tighten(self.0.as_fd(), DIR_MODE)?;
+        owner_only_under(self.sub(Path::new(""))?, "")
     }
 
     /// The file `name`, which must be there, for writing over.
@@ -322,6 +369,39 @@ fn walk(dir: OwnedFd, rel: &str, out: &mut Vec<String>) -> std::io::Result<()> {
     for (c, name) in subs {
         let fd = open_nofollow(dir.as_fd(), &c, DIR, Mode::empty(), Path::new(&name))?;
         walk(fd, &name, out)?;
+    }
+    Ok(())
+}
+
+/// What is under `dir`, whose name is `rel`, made its owner's alone as [`StateDir::owner_only`]
+/// makes it.
+fn owner_only_under(dir: OwnedFd, rel: &str) -> std::io::Result<()> {
+    for x in rustix::fs::Dir::new(rustix::io::dup(&dir)?)? {
+        let x = x?;
+        let c = x.file_name().to_bytes();
+        if c == b"." || c == b".." {
+            continue;
+        }
+        let c = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(c).to_owned();
+        let st = rustix::fs::statat(&dir, &c, AtFlags::SYMLINK_NOFOLLOW)?;
+        let s = c.to_string_lossy();
+        let name = if rel.is_empty() { s.into_owned() } else { format!("{rel}/{s}") };
+        match FileType::from_raw_mode(st.st_mode) {
+            FileType::Directory => {
+                let fd = open_nofollow(dir.as_fd(), &c, DIR, Mode::empty(), Path::new(&name))?;
+                tighten(fd.as_fd(), DIR_MODE)?;
+                owner_only_under(fd, &name)?;
+            }
+            FileType::RegularFile if others_let_in(st.st_mode) => {
+                // Not to block, should it be something else by the time it is opened.
+                let flags = OFlags::RDONLY | OFlags::NONBLOCK;
+                let fd = open_nofollow(dir.as_fd(), &c, flags, Mode::empty(), Path::new(&name))?;
+                if FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode) == FileType::RegularFile {
+                    tighten(fd.as_fd(), FILE_MODE)?;
+                }
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
