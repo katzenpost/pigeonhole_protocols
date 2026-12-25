@@ -3,13 +3,13 @@
 //! [`SealedFile`], and the whole of it is sealed and written out after every commit.
 
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::protocols::katzenqt1::client::seal;
+use crate::protocols::katzenqt1::client::state_dir::{StateDir, tmp_name};
 use crate::secret::Secret;
 
 /// How every sealed file starts.
@@ -32,18 +32,32 @@ pub fn is_sealed(kept: &[u8]) -> bool {
     kept.starts_with(MAGIC)
 }
 
-/// Write `bytes` to `path` in its place: to a file beside it first, synced unless `no_sync`, then
-/// renamed over it, so that a crash leaves either the old file or the new one.
+/// Write `bytes` to `path` in its place, as [`write_in_place_at`] does in the directory `path` is
+/// in.
 pub fn write_in_place(path: &Path, bytes: &[u8], no_sync: bool) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp);
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file's path")
+    })?;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    write_in_place_at(&StateDir::open(dir)?, Path::new(name), bytes, no_sync)
+}
+
+/// Write `bytes` to the file `name` under `dir` in its place: to a file beside it first, synced
+/// unless `no_sync`, then renamed over it, and the directory it is in synced, so that a crash
+/// leaves either the old file or the new one.
+pub fn write_in_place_at(
+    dir: &StateDir,
+    name: &Path,
+    bytes: &[u8],
+    no_sync: bool,
+) -> std::io::Result<()> {
+    let tmp = tmp_name(name);
+    let _ = dir.remove(&tmp);
+    let written = dir
+        .create_new(&tmp)
         .and_then(|mut f| {
             f.write_all(bytes)?;
             if !no_sync {
@@ -51,20 +65,21 @@ pub fn write_in_place(path: &Path, bytes: &[u8], no_sync: bool) -> std::io::Resu
             }
             Ok(())
         })
-        .and_then(|()| std::fs::rename(&tmp, path));
+        .and_then(|()| dir.rename(&tmp, name));
     if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = dir.remove(&tmp);
         return Err(e);
     }
-    if !no_sync && let Some(dir) = path.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
+    if !no_sync {
+        dir.sync(name.parent().unwrap_or(Path::new("")))?;
     }
     Ok(())
 }
 
-/// A redb database's bytes, in memory, kept on disk sealed whole at `path`.
+/// A redb database's bytes, in memory, kept on disk sealed whole as a file under a directory.
 pub struct SealedFile {
-    path: PathBuf,
+    dir: StateDir,
+    name: PathBuf,
     key: Secret,
     no_sync: bool,
     bytes: RwLock<Zeroizing<Vec<u8>>>,
@@ -72,7 +87,7 @@ pub struct SealedFile {
 
 impl std::fmt::Debug for SealedFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SealedFile({})", self.path.display())
+        write!(f, "SealedFile({})", self.name.display())
     }
 }
 
@@ -84,20 +99,33 @@ pub enum Unopened {
 }
 
 impl SealedFile {
-    /// The database sealed at `path`, or an empty one if there is no file there.
-    pub fn open(path: PathBuf, key: Secret, no_sync: bool) -> Result<SealedFile, Unopened> {
-        let bytes = match std::fs::read(&path) {
+    /// The database sealed as `name` under `dir`, or an empty one if there is no file there.
+    pub fn open(
+        dir: StateDir,
+        name: impl Into<PathBuf>,
+        key: Secret,
+        no_sync: bool,
+    ) -> Result<SealedFile, Unopened> {
+        let name = name.into();
+        let bytes = match dir.read(&name) {
             Ok(kept) => open_file(&key, &kept).ok_or(Unopened::Locked)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Zeroizing::new(Vec::new()),
             Err(e) => return Err(Unopened::Io(e)),
         };
-        Ok(SealedFile::new(path, key, no_sync, bytes))
+        Ok(SealedFile::new(dir, name, key, no_sync, bytes))
     }
 
-    /// A database of `bytes`, to be kept sealed at `path`.
-    pub fn new(path: PathBuf, key: Secret, no_sync: bool, bytes: Zeroizing<Vec<u8>>) -> SealedFile {
+    /// A database of `bytes`, to be kept sealed as `name` under `dir`.
+    pub fn new(
+        dir: StateDir,
+        name: impl Into<PathBuf>,
+        key: Secret,
+        no_sync: bool,
+        bytes: Zeroizing<Vec<u8>>,
+    ) -> SealedFile {
         SealedFile {
-            path,
+            dir,
+            name: name.into(),
             key,
             no_sync,
             bytes: RwLock::new(bytes),
@@ -107,7 +135,7 @@ impl SealedFile {
     /// Seal the whole database and write it in place of the last.
     pub fn save(&self) -> std::io::Result<()> {
         let sealed = seal_file(&self.key, &self.bytes.read().unwrap());
-        write_in_place(&self.path, &sealed, self.no_sync)
+        write_in_place_at(&self.dir, &self.name, &sealed, self.no_sync)
     }
 }
 

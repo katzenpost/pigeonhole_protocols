@@ -1,5 +1,5 @@
 name: rust
-on: [push, pull_request]
+on: [pull_request, workflow_dispatch]
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -10,6 +10,8 @@ jobs:
           components: clippy
       - run: cd rust && cargo clippy --release --all-targets -- -D warnings
       - run: mkdir -p "$RUNNER_TEMP/tmp" && TMPDIR="$RUNNER_TEMP/tmp" sh -c 'cd rust && cargo test --release'
+      # The state directory's calls, as the kernel sees them: openat2 beneath it, no link followed.
+      - run: sudo apt-get install -y strace && mkdir -p "$RUNNER_TEMP/tmp" && TMPDIR="$RUNNER_TEMP/tmp" sh scripts/strace-state-dir.sh
   no-std:
     runs-on: ubuntu-latest
     steps:
